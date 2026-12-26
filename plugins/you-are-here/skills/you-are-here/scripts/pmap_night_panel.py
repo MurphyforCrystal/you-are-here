@@ -11,13 +11,13 @@ TEXT = {
     "zh": {"title": "昨夜", "done": "做完", "partial": "做了一部分", "blocked": "卡住", "unfinished": "没做完",
            "failed": "出错", "not_started": "没开始", "running": "还在跑，或中途断了", "stopped": "停下原因",
            "claims": "以下是 AI 自己的说法，代码还没人看过，也没有合并。", "checks": "检查", "ask": "等你定",
-           "files": "个文件", "look": "看改动", "left": "额度"},
+           "files": "个文件", "look": "看改动", "left": "额度", "unmeasured": "未获取结束时的额度"},
     "en": {"title": "Last night", "done": "done", "partial": "partly done", "blocked": "blocked",
            "unfinished": "unfinished", "failed": "failed", "not_started": "not started",
            "running": "still running, or cut off", "stopped": "Stopped because",
            "claims": "This is the agent's own account. Nobody has reviewed the code and nothing is merged.",
            "checks": "Checks", "ask": "For you to decide", "files": "files", "look": "See the changes",
-           "left": "Plan"},
+           "left": "Plan", "unmeasured": "ending balance unavailable"},
 }
 # night.py writes its reasons in English; the ones without numbers have a Chinese wording here.
 REASON_ZH = {
@@ -43,6 +43,8 @@ def reason(text, lang):
 def budget_text(budget, L):
     before = {w["name"]: w["left"] for w in (budget.get("before") or {}).get("windows") or []}
     after = {w["name"]: w["left"] for w in (budget.get("after") or {}).get("windows") or []}
+    if before and not after:
+        return L["unmeasured"]
     return " · ".join(f"{name} {before[name]:g}% → {after[name]:g}%" for name in before if name in after)
 
 

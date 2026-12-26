@@ -95,7 +95,8 @@ $NIGHT run . --do next --do export-docs --agent codex --until 07:30 # one night,
 ```
 
 In the morning the map has a "Last night" panel: what was done, what the agent says it checked, what it left for you
-to decide, how much of the plan it used, and the command that shows each change.
+to decide, the plan balance before and after work when available, and the command that shows each change.
+Claude needs a model reply for each balance check, so it skips the extra check at the end.
 
 - **Only what you settled.** It runs open map items you name with `--do`. It does not look for ideas. An item that
   waits on an unfinished step or on a decision you have not answered cannot run, nor can one that merges, publishes
@@ -109,7 +110,8 @@ to decide, how much of the plan it used, and the command that shows each change.
   commit. The agent runs in its CLI's own sandbox with no network, and git history is read-only to it; the runner makes
   the commits. Nothing is pushed, merged or deleted. Review a branch before you run or merge it.
 - **No network** also means no package installs. If a project needs them, pass your own command:
-  `--setup "npm ci"`. It runs in each worktree before the agent, outside the sandbox.
+  `--setup "npm ci"`. It runs in each worktree before the agent, outside the sandbox. Setup counts toward the item
+  time limit. Both agents check the budget before setup. Only Codex can check again immediately after setup for free.
 
 Needs Claude Code or Codex logged in to a plan, on macOS, Linux or WSL2 (on Linux, Claude's sandbox needs `bubblewrap`
 and `socat`). Grok is left out because its CLI gives no reading of what is left. Keep the machine awake yourself, for

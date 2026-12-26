@@ -66,6 +66,19 @@ class Budget(unittest.TestCase):
                      claude_info(isUsingOverage=True)):
             self.assertEqual(word("claude", quota.claude_budget_from(info))[0], "stop")
 
+    def test_both_credit_flags_must_explicitly_rule_out_paid_usage(self):
+        for credits in ({}, {"hasCredits": False}, {"unlimited": False},
+                        {"hasCredits": False, "unlimited": None}, {"hasCredits": 0, "unlimited": False}):
+            with self.subTest(credits=credits):
+                limits = codex_limits()
+                limits["rateLimits"]["credits"] = credits
+                budget = quota.codex_budget_from(limits)
+                self.assertIsNone(budget.paid)
+                self.assertEqual(word("codex", budget)[0], "stop")
+        limits = codex_limits()
+        limits["rateLimits"]["credits"] = {"unlimited": True}
+        self.assertIs(quota.codex_budget_from(limits).paid, True)
+
     def test_an_unreadable_budget_never_starts(self):
         api_key = {k: v for k, v in claude_info().items() if k != "unifiedWindows"}
         for b in (quota.claude_budget_from(api_key), quota.claude_budget_from(None), quota.codex_budget_from({}),
@@ -184,11 +197,11 @@ class StartChecks(unittest.TestCase):
 
         def setup(*args, **kwargs):
             clock.time.return_value = NOW + 60
-            return 0
+            return mock.Mock(returncode=0)
 
         m = project_map()
         with mock.patch.object(night, "Worktree") as tree, mock.patch("builtins.open", mock.mock_open()), \
-                mock.patch.object(night.subprocess, "call", side_effect=setup) as prepare, \
+                mock.patch.object(night.subprocess, "Popen", side_effect=setup) as prepare, \
                 mock.patch.object(night, "run_agent", side_effect=AssertionError("agent launched after deadline")), \
                 contextlib.redirect_stdout(io.StringIO()):
             reason = self.runner.work(night.candidates(m, [])[0], m, [], "base", self.args)
@@ -196,6 +209,35 @@ class StartChecks(unittest.TestCase):
         tree.return_value.commit.assert_not_called()
         self.assertEqual(reason, "the time you set")
         self.assertEqual(self.runner.result["jobs"][0]["status"], "not_started")
+
+    def test_hung_setup_is_stopped_at_either_deadline_or_by_hand(self, clock, stop):
+        m = project_map()
+        for reason in ("stopped by hand", "the time you set", "--max-minutes was up"):
+            with self.subTest(reason=reason):
+                stop.clear()
+                clock.time.return_value = NOW
+                self.runner.until = pmap.dt.datetime.fromtimestamp(NOW + 120)
+                self.args.max_minutes = 1
+
+                def pending(timeout):
+                    if reason == "stopped by hand":
+                        stop.set()
+                    else:
+                        clock.time.return_value += 120 if reason == "the time you set" else 60
+                    raise subprocess.TimeoutExpired("prepare", timeout)
+
+                with mock.patch.object(night, "Worktree") as tree, mock.patch("builtins.open", mock.mock_open()), \
+                        mock.patch.object(night.subprocess, "Popen") as start, \
+                        mock.patch.object(night, "stop_process") as terminate, mock.patch.object(night, "run_agent") as run, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    start.return_value.poll.return_value = None
+                    start.return_value.wait.side_effect = pending
+                    self.runner.work(night.candidates(m, [])[0], m, [], "base", self.args)
+                self.assertTrue(start.call_args[1]["start_new_session"])
+                terminate.assert_called_once_with(start.return_value)
+                run.assert_not_called()
+                tree.return_value.commit.assert_not_called()
+                self.assertEqual(self.runner.result["jobs"][-1]["note"], reason)
 
 
 class Report(unittest.TestCase):
@@ -335,9 +377,65 @@ class Run(unittest.TestCase):
                 page = read(os.path.join(self.d, "index.html"))
                 self.assertIn("Added it.", page)
                 self.assertIn(job["branch"], page)
-                self.assertEqual(result["budget"]["after"]["windows"][0]["left"], 60)
+                self.assertEqual(result["budget"]["before"]["windows"][0]["left"], 60)
+                if agent == "codex":
+                    self.assertEqual(result["budget"]["after"]["windows"][0]["left"], 60)
+                else:
+                    self.assertNotIn("after", result["budget"])
+                    self.assertIn(panel.TEXT["zh"]["unmeasured"], page)
         for call in self.calls():
             self.assertEqual(call["keys"], [])
+
+    def test_quick_codex_job_gets_a_distinct_end_reading(self):
+        result = self.night([codex_limits(), codex_limits(short=53)], [{"report": DONE}])
+        self.assertEqual(result["budget"]["after"]["windows"][0]["left"], 47)
+        self.assertIn("60% → 47%", read(os.path.join(self.d, "index.html")))
+
+    def test_failed_final_read_does_not_reuse_start_of_job(self):
+        result = self.night([codex_limits(), {}], [{"report": DONE}])
+        self.assertEqual(result["jobs"][0]["status"], "done")
+        self.assertNotIn("after", result["budget"])
+        self.assertNotIn("60% → 60%", read(os.path.join(self.d, "index.html")))
+
+    def test_no_item_time_starts_neither_setup_nor_a_budget_probe(self):
+        self.assertIsNone(self.night([codex_limits()], [{"report": DONE}], "--max-minutes", "0", "--setup", "exit 0"))
+        self.assertIn("--max-minutes", self.exit)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "asked")))
+
+    def test_setup_cannot_bypass_a_change_in_codex_credits(self):
+        result = self.night([codex_limits(), codex_limits(credits=True)], [{"report": DONE}], "--setup", "exit 0")
+        self.assertIn("paid usage", result["stopped"])
+        self.assertEqual(result["jobs"][0]["status"], "not_started")
+        self.assertEqual(self.calls(), [])
+
+    def test_setup_and_finish_do_not_add_paid_claude_probes(self):
+        result = self.night([claude_info()], [{"report": DONE}], "--setup", "exit 0", agent="claude")
+        self.assertEqual(result["jobs"][0]["status"], "done")
+        self.assertEqual(read(os.path.join(self.home, "asked")), "1")
+        self.assertNotIn("after", result["budget"])
+
+    def test_paid_claude_still_stops_before_setup(self):
+        result = self.night([claude_info(overage="allowed")], [{"report": DONE}], "--setup", "exit 0", agent="claude")
+        self.assertIn("paid usage", result["stopped"])
+        self.assertNotIn("folder", result["jobs"][0])
+        self.assertEqual(self.calls(), [])
+
+    def test_another_map_writer_prevents_a_second_start(self):
+        with pmap.locked(self.d):
+            self.assertIsNone(self.night([codex_limits()], [{"report": DONE}]))
+            self.assertIn("another run", self.exit)
+            self.assertEqual(self.calls(), [])
+
+    def test_finish_defers_the_panel_update_while_the_map_is_locked(self):
+        previous = read(os.path.join(self.d, "index.html"))
+        with contextlib.ExitStack() as locks:
+            def finish(*args):
+                locks.enter_context(pmap.locked(self.d))
+                return "ended", DONE
+            with mock.patch.object(night, "run_agent", side_effect=finish):
+                result = self.night([codex_limits()], [{"report": DONE}])
+        self.assertTrue(result["ended"])
+        self.assertEqual(read(os.path.join(self.d, "index.html")), previous)
 
     def test_the_sandbox_flags_are_always_there(self):
         self.night([codex_limits()], [{"report": DONE}])

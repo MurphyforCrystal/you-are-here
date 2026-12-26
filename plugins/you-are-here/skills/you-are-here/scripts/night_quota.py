@@ -64,7 +64,11 @@ def codex_budget_from(result):
     credits = limits.get("credits")
     paid = None
     if isinstance(credits, dict):
-        paid = bool(credits.get("hasCredits") or credits.get("unlimited"))
+        has_credits, unlimited = credits.get("hasCredits"), credits.get("unlimited")
+        if has_credits is True or unlimited is True:
+            paid = True
+        elif has_credits is False and unlimited is False:
+            paid = False
     if "usage_based" in str(limits.get("planType")) or limits.get("planType") == "hc_consumption":
         paid = True  # these plans bill by use from the first token
     return Budget(windows, paid, result.get("ordinaryUsageAllowed") is False or bool(limits.get("rateLimitReachedType")),

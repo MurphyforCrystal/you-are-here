@@ -205,6 +205,27 @@ def stop_process(p):
     # the group may outlive its leader: a test server started in the background, for example
 
 
+def run_setup(command, worktree, log_path, deadline):
+    """The user's shell command has the same stop button and deadline as the task."""
+    with open(log_path, "ab") as log:
+        try:
+            p = subprocess.Popen(command, shell=True, cwd=worktree, stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=log, start_new_session=True)
+        except OSError as e:
+            log.write(f"could not start setup: {e}\n".encode())
+            return False
+        while p.poll() is None:
+            remaining = deadline - time.time()
+            if STOP.is_set() or remaining <= 0:
+                stop_process(p)
+                return False
+            try:
+                p.wait(timeout=min(0.5, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+        return p.returncode == 0
+
+
 def run_agent(night, cmd, worktree, log_path, deadline):
     """Run one agent until it ends, the budget or the time is up, or the night is stopped.
     Returns (how, closing report or None); how is ended | budget | time | interrupted | failed."""
@@ -364,7 +385,6 @@ class Night:
             self.stamp = f"{now}-{n}"
         self.dir = os.path.join(d, "night", self.stamp)
         self.retry_seconds = 5
-        self.last = None  # the newest budget with readable windows
         self.result = {"started": pmap.now_iso(), "ended": None, "agent": self.agent, "pid": os.getpid(),
                        "until": self.until.isoformat(timespec="minutes"), "keep": self.keep,
                        "keep_week": self.keep_week, "budget": {}, "stopped": None, "jobs": []}
@@ -374,7 +394,7 @@ class Night:
         if budget.error and not STOP.wait(self.retry_seconds):  # one hiccup should not end the night
             budget = quota.READERS[self.agent](self.exe, self.dir)
         if budget.windows:
-            self.last = budget
+            self.result["budget"].setdefault("before", budget.as_dict())
         return budget
 
     def verdict(self, budget):
@@ -382,8 +402,6 @@ class Night:
 
     def over(self, budget):
         """Must a running agent stop now? A budget that turned unreadable counts: it is no longer known to be safe."""
-        if budget.windows:
-            self.last = budget
         return self.verdict(budget)[0] != "go"
 
     def over_live(self, budget):
@@ -397,9 +415,6 @@ class Night:
         return self.over(budget)
 
     def save(self):
-        if self.last:
-            self.result["budget"].setdefault("before", self.last.as_dict())
-            self.result["budget"]["after"] = self.last.as_dict()
         pmap.dump_json(os.path.join(self.dir, "result.json"), self.result)
         pmap.dump_json(os.path.join(self.d, "night.json"), self.result)
 
@@ -448,18 +463,24 @@ class Night:
         self.result["jobs"].append(entry)
         self.save()
         print(f"\n{job['title']}\n  branch {tree.branch}", flush=True)
+        spent, resumed = 0.0, False
         ends = self.stop_reason()
         if args.setup and not ends:
-            with open(log_path, "ab") as log:
-                ok = subprocess.call(args.setup, shell=True, cwd=path, stdin=subprocess.DEVNULL, stdout=log, stderr=log) == 0
-            if not ok:
+            started = time.time()
+            ok = run_setup(args.setup, path, log_path, min(started + args.max_minutes * 60, self.until.timestamp()))
+            spent = time.time() - started
+            ends = self.stop_reason()
+            if not ends and spent >= args.max_minutes * 60:
+                entry.update(status="not_started", note="--max-minutes was up")
+                return None
+            if not ends and not ok:
                 entry.update(status="failed", note="your --setup command failed; see the log")
                 return None
-            ends = self.stop_reason()
+            if not ends and self.agent == "codex":
+                ends = self.clear_to_go()  # A fresh Claude probe would itself spend plan usage.
         if ends:
             entry.update(status="not_started", note=ends)
             return ends
-        spent, resumed = 0.0, False
         while True:
             left = args.max_minutes * 60 - spent
             started = time.time()
@@ -513,6 +534,11 @@ class Night:
                     ends = "two items in a row failed"
                 if ends:
                     break
+            # A preflight or mid-task sample cannot tell us the ending balance.
+            if self.agent == "codex" and not self.stop_reason() and any("minutes" in j for j in self.result["jobs"]):
+                final = quota.READERS[self.agent](self.exe, self.dir)
+                if final.windows:
+                    self.result["budget"]["after"] = final.as_dict()
         finally:
             named = {j["id"] for j in self.result["jobs"]}
             self.result["jobs"] += [{"id": j["id"], "title": j["title"], "status": "not_started", "summary": "",
@@ -520,7 +546,12 @@ class Night:
             self.result["stopped"] = ends or "every item had its turn"
             self.result["ended"] = pmap.now_iso()
             self.save()
-            refresh_page(self.d)
+            try:
+                with pmap.locked(self.d):
+                    refresh_page(self.d)
+            except SystemExit as e:
+                # The next render picks up night.json. Do not overwrite a concurrent render.
+                print(f"night: page update deferred ({e})", file=sys.stderr)
         return ends
 
 
@@ -557,6 +588,8 @@ def cmd_plan(a):
 def cmd_run(a):
     if os.name == "nt":
         sys.exit("night: needs macOS, Linux or WSL2, where the agents' sandboxes work")
+    if a.max_minutes <= 0:
+        sys.exit("night: --max-minutes must be positive")
     repo = pmap.repo_root(a.repo)
     d, m, stale = load_map(repo)
     if stale.get("severe"):
@@ -576,14 +609,15 @@ def cmd_run(a):
     ok, base = pmap.git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}")
     if not ok:
         sys.exit("night: the repository has no commit to start from")
-    before = pmap.load_json(os.path.join(d, "night.json"), {}) or {}
-    if before.get("pid") and not before.get("ended") and pid_alive(before["pid"]):
-        sys.exit(f"night: another night run is working on this repo (pid {before['pid']})")
     if pmap.git(repo, "status", "--porcelain")[1]:
         print("note: your uncommitted changes are not part of the night; it starts from the last commit")
-    night = Night(repo, d, a, exe)
-    os.makedirs(night.dir)
-    night.save()
+    with pmap.locked(d):
+        before = pmap.load_json(os.path.join(d, "night.json"), {}) or {}
+        if before.get("pid") and not before.get("ended") and pid_alive(before["pid"]):
+            sys.exit(f"night: another night run is working on this repo (pid {before['pid']})")
+        night = Night(repo, d, a, exe)
+        os.makedirs(night.dir)
+        night.save()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: STOP.set())
     print(f"night: {len(jobs)} item(s) with {a.agent} until {a.until.strftime('%H:%M')}, "
