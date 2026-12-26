@@ -228,6 +228,28 @@ class PmapTest(unittest.TestCase):
         self.assertEqual(facts["delta"]["worktree_changed"], ["docs/core.py", "src/core.py"])
         self.assertEqual(facts["delta"]["touched_parts"], {"core": 1, "docs": 1})
 
+    def test_unstaged_rename_touches_both_modules_and_keeps_next_record(self):
+        self.pmap("collect", "--no-gh")
+        self.write_map(MAP)
+        self.pmap("render")
+        os.makedirs(os.path.join(self.repo, "docs"))
+        sh("git", "-C", self.repo, "config", "status.renames", "true")
+        os.rename(os.path.join(self.repo, "src", "core.py"),
+                  os.path.join(self.repo, "docs", "core.py"))
+        sh("git", "-C", self.repo, "add", "-N", "docs/core.py")
+        put(os.path.join(self.repo, "untracked.txt"), "next status record\n")
+        raw = sh("git", "-C", self.repo, "status", "--porcelain=v1", "-z",
+                 "--untracked-files=all").stdout
+        self.assertEqual(raw.split("\0"), [" R docs/core.py", "src/core.py",
+                                             "?? untracked.txt", ""])
+        self.pmap("collect", "--no-gh")
+        facts = json.loads(read(os.path.join(self.out, "facts.json")))
+        self.assertEqual(facts["git"]["worktree"], {
+            "modified": 1, "untracked": 1, "paths": ["docs/core.py", "untracked.txt"]})
+        self.assertEqual(facts["delta"]["worktree_changed"],
+                         ["docs/core.py", "src/core.py", "untracked.txt"])
+        self.assertEqual(facts["delta"]["touched_parts"], {"core": 1, "docs": 1})
+
     def test_github_delta(self):
         sys.path.insert(0, os.path.dirname(PMAP))
         import pmap

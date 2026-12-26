@@ -146,8 +146,8 @@ def worktree(repo):
                 continue
             code, path = t[:2], t[3:]
             source = None
-            if code[0] in "RC":  # rename/copy: the next token is the source path
-                source = toks[i] if code[0] == "R" and i < len(toks) else None
+            if "R" in code or "C" in code:  # either XY column can describe a rename/copy
+                source = toks[i] if "R" in code and i < len(toks) else None
                 i += 1
             entries.append((code, path, source))
     fp = {}
