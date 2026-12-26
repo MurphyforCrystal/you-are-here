@@ -202,6 +202,7 @@ class StartChecks(unittest.TestCase):
         m = project_map()
         with mock.patch.object(night, "Worktree") as tree, mock.patch("builtins.open", mock.mock_open()), \
                 mock.patch.object(night.subprocess, "Popen", side_effect=setup) as prepare, \
+                mock.patch.object(night, "stop_process"), \
                 mock.patch.object(night, "run_agent", side_effect=AssertionError("agent launched after deadline")), \
                 contextlib.redirect_stdout(io.StringIO()):
             reason = self.runner.work(night.candidates(m, [])[0], m, [], "base", self.args)
@@ -209,6 +210,16 @@ class StartChecks(unittest.TestCase):
         tree.return_value.commit.assert_not_called()
         self.assertEqual(reason, "the time you set")
         self.assertEqual(self.runner.result["jobs"][0]["status"], "not_started")
+
+    def test_setup_cleans_up_the_group_even_if_the_shell_has_exited(self, clock, _stop):
+        clock.time.return_value = NOW
+        for code in (0, 7):
+            with self.subTest(code=code), mock.patch("builtins.open", mock.mock_open()), \
+                    mock.patch.object(night.subprocess, "Popen") as start, \
+                    mock.patch.object(night, "stop_process") as terminate:
+                start.return_value.poll.return_value = start.return_value.returncode = code
+                self.assertEqual(night.run_setup("prepare", ".", "log", NOW + 60), code == 0)
+                terminate.assert_called_once_with(start.return_value)
 
     def test_hung_setup_is_stopped_at_either_deadline_or_by_hand(self, clock, stop):
         m = project_map()

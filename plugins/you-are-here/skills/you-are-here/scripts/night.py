@@ -214,16 +214,18 @@ def run_setup(command, worktree, log_path, deadline):
         except OSError as e:
             log.write(f"could not start setup: {e}\n".encode())
             return False
-        while p.poll() is None:
-            remaining = deadline - time.time()
-            if STOP.is_set() or remaining <= 0:
-                stop_process(p)
-                return False
-            try:
-                p.wait(timeout=min(0.5, remaining))
-            except subprocess.TimeoutExpired:
-                pass
-        return p.returncode == 0
+        try:
+            while p.poll() is None:
+                remaining = deadline - time.time()
+                if STOP.is_set() or remaining <= 0:
+                    return False
+                try:
+                    p.wait(timeout=min(0.5, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            return p.returncode == 0
+        finally:
+            stop_process(p)  # The shell can exit while a child is still writing to the worktree.
 
 
 def run_agent(night, cmd, worktree, log_path, deadline):
