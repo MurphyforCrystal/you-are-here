@@ -85,6 +85,23 @@ class Budget(unittest.TestCase):
                   quota.codex_budget_from({"rateLimits": {"primary": None}}), quota.Budget(error="x")):
             self.assertEqual(word("claude", b)[0], "stop")
 
+    def test_absent_window_is_optional_but_an_unreadable_window_stops(self):
+        limits, info = codex_limits(), claude_info()
+        limits["rateLimits"]["secondary"] = None
+        del info["unifiedWindows"]["seven_day"]
+        self.assertEqual(word("codex", quota.codex_budget_from(limits))[0], "go")
+        self.assertEqual(word("claude", quota.claude_budget_from(info))[0], "go")
+        for value in (None, False, "0"):
+            limits["rateLimits"]["secondary"] = {"usedPercent": value, "windowDurationMins": 10080}
+            info["unifiedWindows"]["seven_day"] = {"utilization": value}
+            self.assertEqual(word("codex", quota.codex_budget_from(limits))[0], "stop")
+            self.assertEqual(word("claude", quota.claude_budget_from(info))[0], "stop")
+
+    def test_provider_refusal_without_a_short_window_shortage_stops(self):
+        blocked = dict(codex_limits(), ordinaryUsageAllowed=False)
+        self.assertEqual(word("codex", quota.codex_budget_from(blocked))[0], "stop")
+        self.assertEqual(word("claude", quota.claude_budget_from(claude_info(status="rejected")))[0], "stop")
+
     def test_the_short_window_waits_and_the_week_stops(self):
         self.assertEqual(word("codex", quota.codex_budget_from(codex_limits(short=75))),
                          ("wait", "25% of the short window is left and 25% is kept for you", NOW + 3600))
@@ -164,6 +181,16 @@ class Picking(unittest.TestCase):
         m["next_step"]["title"] = "CSV writer"
         self.assertIsNone(self.why([{"id": "fmt", "answer": "csv"}], m)["next"])
 
+    def test_next_id_cannot_hide_a_prerequisite_or_select_an_ambiguous_item(self):
+        m = project_map()
+        m["chain"]["nodes"][1]["id"] = m["chain"]["edges"][0]["to"] = "next"
+        self.assertEqual(pmap.validate(m), [])
+        self.assertIn("waits for", self.why(m=m)["next"] or "")
+        m["chain"]["nodes"][0]["status"] = "done"
+        self.assertIsNotNone(self.why(m=m)["next"])
+        m["next_step"]["title"] = m["chain"]["nodes"][1]["label"]
+        self.assertIsNone(self.why(m=m)["next"])
+
     def test_the_prompt_separates_made_and_open_decisions(self):
         job = night.candidates(project_map(), [])[0]
         text = night.prompt_for(job, project_map(), [], False)
@@ -191,6 +218,29 @@ class StartChecks(unittest.TestCase):
 
         self.runner.read = read
         self.assertEqual(self.runner.clear_to_go(), "stopped by hand")
+
+    def test_usage_reads_and_retries_fit_the_remaining_time(self, clock, stop):
+        clock.time.return_value = NOW
+        with mock.patch.dict(quota.READERS, {"codex": mock.Mock(return_value=quota.Budget(error="offline"))}), \
+                mock.patch.object(stop, "wait") as wait:
+            reader = quota.READERS["codex"]
+            self.runner.until = pmap.dt.datetime.fromtimestamp(NOW + 2)
+            self.runner.read()
+            self.assertEqual(reader.call_args[1].get("timeout"), 2)
+            wait.assert_not_called()
+            reader.reset_mock()
+            self.runner.until = self.args.until
+
+            def advance(seconds):
+                clock.time.return_value += seconds
+                return False
+
+            wait.side_effect = advance
+            self.runner.read(NOW + 8)
+            self.assertEqual([call[1]["timeout"] for call in reader.call_args_list], [8, 3])
+            clock.time.return_value = NOW + 8
+            self.runner.read(NOW + 8)
+            self.assertEqual(reader.call_count, 2)
 
     def test_deadline_during_setup_starts_no_agent(self, clock, _stop):
         clock.time.return_value = NOW
@@ -270,6 +320,18 @@ class Report(unittest.TestCase):
                 self.assertNotIn(bad, page)
             pmap.dump_json(os.path.join(d, "night.json"), {"started": "2020-01-01T00:00:00+00:00", "jobs": [job]})
             self.assertEqual(panel.night_section(d, "en"), panel.BEGIN + panel.END)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires a process-local timezone")
+    def test_until_uses_the_offset_of_the_local_deadline(self):
+        try:
+            with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+                time.tzset()
+                for month, day in ((3, 7), (10, 31), (11, 1)):
+                    now = pmap.dt.datetime(2026, month, day, 22).astimezone()
+                    until = night.parse_until("07:30", now)
+                    self.assertEqual(time.strftime("%H:%M", time.localtime(until.timestamp())), "07:30")
+        finally:
+            time.tzset()
 
     def test_until_is_the_next_such_time(self):
         now = pmap.dt.datetime(2026, 12, 25, 23, 40).astimezone()
@@ -397,6 +459,16 @@ class Run(unittest.TestCase):
         for call in self.calls():
             self.assertEqual(call["keys"], [])
 
+    def test_distinct_non_ascii_and_dotted_ids_get_separate_branches_and_folders(self):
+        m = project_map()
+        ids = ("导入", "导出", "api.lock", "api..test")
+        m["remaining"] = [{"id": k, "label": "补" + k, "status": "not_started"} for k in ids]
+        pmap.dump_json(os.path.join(self.d, "map.json"), m)
+        result = self.night([codex_limits()], [{"report": DONE}], do=ids)
+        self.assertEqual([j["status"] for j in result["jobs"]], ["done"] * len(ids))
+        for key in ("branch", "folder"):
+            self.assertEqual(len({j[key] for j in result["jobs"]}), len(ids))
+
     def test_quick_codex_job_gets_a_distinct_end_reading(self):
         result = self.night([codex_limits(), codex_limits(short=53)], [{"report": DONE}])
         self.assertEqual(result["budget"]["after"]["windows"][0]["left"], 47)
@@ -442,7 +514,7 @@ class Run(unittest.TestCase):
         with contextlib.ExitStack() as locks:
             def finish(*args):
                 locks.enter_context(pmap.locked(self.d))
-                return "ended", DONE
+                return "ended", DONE, None
             with mock.patch.object(night, "run_agent", side_effect=finish):
                 result = self.night([codex_limits()], [{"report": DONE}])
         self.assertTrue(result["ended"])
@@ -474,6 +546,14 @@ class Run(unittest.TestCase):
         job = result["jobs"][0]
         self.assertEqual((job["status"], job["files"]), ("unfinished", 1))
         self.assertIn("29% of the week", result["stopped"])
+
+    def test_an_unreadable_live_window_stops_without_another_claude_probe(self):
+        event = claude_info(week=None)
+        result = self.night([claude_info()], [{"event": event}, {"report": DONE}], agent="claude")
+        self.assertIn("seven_day", result["stopped"])
+        self.assertEqual(read(os.path.join(self.home, "asked")), "1")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(result["jobs"][0]["status"], "unfinished")
 
     def test_paid_usage_in_the_agents_own_stream_stops_it(self):
         result = self.night([claude_info(), claude_info(overage="allowed")],

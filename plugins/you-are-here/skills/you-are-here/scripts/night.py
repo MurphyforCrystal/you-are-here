@@ -53,21 +53,24 @@ def candidates(m, answers):
     chain = m.get("chain") or {}
     nodes = [n for n in chain.get("nodes") or [] if isinstance(n, dict)]
     node_by_id = {n.get("id"): n for n in nodes}
-    by_title, seen = {}, set()
+    by_title, by_id = {}, {}
     key = lambda text: str(text).strip().casefold()
 
     def add(item_id, title, detail, why_not):
         # Keep the first id (often "next"), but also respect blockers on the same work in the list or chain.
-        same = by_title.get(key(title))
+        same, previous = by_title.get(key(title)), by_id.get(item_id)
+        if previous and previous is not same:
+            previous["why_not"] = previous["why_not"] or why_not or "shares its id with another item"
+            if same:
+                same["why_not"] = same["why_not"] or why_not
+            return
         if same:
+            by_id[item_id] = same
             same["why_not"] = same["why_not"] or why_not
             return
-        if item_id in seen:
-            return
-        seen.add(item_id)
         if not why_not and OUTWARD.search(title):
             why_not = "reaches other people or cannot be undone, so it stays yours"
-        by_title[key(title)] = {"id": item_id, "title": title, "detail": detail, "why_not": why_not}
+        by_id[item_id] = by_title[key(title)] = {"id": item_id, "title": title, "detail": detail, "why_not": why_not}
 
     def node_waits_for(node):
         if node.get("status") == "stuck":
@@ -230,15 +233,15 @@ def run_setup(command, worktree, log_path, deadline):
 
 def run_agent(night, cmd, worktree, log_path, deadline):
     """Run one agent until it ends, the budget or the time is up, or the night is stopped.
-    Returns (how, closing report or None); how is ended | budget | time | interrupted | failed."""
-    lines, report, how = queue.Queue(), None, None
+    Returns (how, closing report, reason to end the night). A short-window pause has no end reason."""
+    lines, report, how, ends = queue.Queue(), None, None, None
     with open(log_path, "ab") as log:
         try:
             p = subprocess.Popen(cmd, cwd=worktree, env=quota.clean_env(), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=log, start_new_session=True)
         except OSError as e:
             log.write(f"could not start: {e}\n".encode())
-            return "failed", None
+            return "failed", None, None
 
         def pump():
             with p.stdout:
@@ -251,39 +254,39 @@ def run_agent(night, cmd, worktree, log_path, deadline):
         try:
             while how is None:
                 try:
-                    raw = lines.get(timeout=0.5)
+                    raw = lines.get(timeout=max(0, min(0.5, deadline - time.time())))
                     if raw is None:
                         break
                     log.write(raw)
                     message = quota.parse(raw)
                     report = closing_report(final_text(message)) or report
                     info = quota.rate_limit_info(message)
-                    if info and night.over_live(quota.claude_budget_from(info)):
-                        how = "budget"
+                    if info:
+                        how, ends = night.check_budget(quota.claude_budget_from(info), live=True)
                 except queue.Empty:
                     if p.poll() is not None and time.time() - ended_at > 5:
                         break  # the agent is gone, but something it started still holds the pipe
                 if p.poll() is None:
                     ended_at = time.time()
-                if how is None and STOP.is_set():
-                    how = "interrupted"
-                if how is None and time.time() >= deadline:
-                    how = "time"
                 if how is None and time.time() >= next_check:
-                    if night.over(night.read()):
-                        how = "budget"
+                    how, ends = night.check_budget(night.read(deadline))
                     next_check = time.time() + night.check_seconds
+                if STOP.is_set():
+                    how, ends = "interrupted", None
+                elif time.time() >= deadline:
+                    how, ends = "time", None
         finally:
             if how is None:
                 try:
-                    p.wait(timeout=30)
+                    p.wait(timeout=max(0, min(30, deadline - time.time())))
                 except subprocess.TimeoutExpired:
-                    pass
+                    if time.time() >= deadline:
+                        how = "time"
             stop_process(p)
         log.flush()
     if how:
-        return how, report
-    return ("ended" if p.returncode == 0 else "failed"), report
+        return how, report, ends
+    return ("ended" if p.returncode == 0 else "failed"), report, None
 
 
 # ---------------------------------------------------------------- git
@@ -356,12 +359,15 @@ class Worktree:
 
 def parse_until(text, now=None):
     """The next HH:MM from now, as local time."""
-    now = now or dt.datetime.now().astimezone()
+    now = dt.datetime.now() if now is None else dt.datetime.fromtimestamp(now.timestamp())
     m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text.strip())
     if not m:
         raise argparse.ArgumentTypeError("use HH:MM, like 07:30")
     until = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
-    return until if until > now else until + dt.timedelta(days=1)
+    if until <= now:
+        until += dt.timedelta(days=1)
+    # Resolve the local offset on the target date. It can change overnight.
+    return until.astimezone()
 
 
 def percent(text):
@@ -372,7 +378,7 @@ def percent(text):
 
 
 def slug(text):
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.")[:40] or "item"
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", text).strip("-")[:40] or "item"
 
 
 class Night:
@@ -391,10 +397,18 @@ class Night:
                        "until": self.until.isoformat(timespec="minutes"), "keep": self.keep,
                        "keep_week": self.keep_week, "budget": {}, "stopped": None, "jobs": []}
 
-    def read(self):
-        budget = quota.READERS[self.agent](self.exe, self.dir)
-        if budget.error and not STOP.wait(self.retry_seconds):  # one hiccup should not end the night
-            budget = quota.READERS[self.agent](self.exe, self.dir)
+    def probe(self, deadline):
+        remaining = deadline - time.time()
+        if STOP.is_set() or remaining <= 0:
+            return quota.Budget(error="usage check stopped")
+        return quota.READERS[self.agent](self.exe, self.dir, timeout=remaining)
+
+    def read(self, deadline=None):
+        deadline = self.until.timestamp() if deadline is None else deadline
+        budget = self.probe(deadline)
+        if (budget.error and not budget.blocked and time.time() + self.retry_seconds < deadline
+                and not STOP.wait(self.retry_seconds)):
+            budget = self.probe(deadline)
         if budget.windows:
             self.result["budget"].setdefault("before", budget.as_dict())
         return budget
@@ -402,19 +416,18 @@ class Night:
     def verdict(self, budget):
         return quota.verdict(self.agent, budget, self.keep, self.keep_week, time.time())
 
-    def over(self, budget):
-        """Must a running agent stop now? A budget that turned unreadable counts: it is no longer known to be safe."""
-        return self.verdict(budget)[0] != "go"
-
-    def over_live(self, budget):
-        """The same for an event in the agent's own stream. Paid usage was off when the run started, and an event
-        can carry only part of the picture, so only what it does say counts."""
-        if budget.paid or budget.blocked:
-            return True
-        if not budget.windows:
-            return False
-        budget.paid = False
-        return self.over(budget)
+    def check_budget(self, budget, live=False):
+        """A running agent can pause for a short reset. A stop must not trigger another paid probe."""
+        if live:
+            # Stream events can omit unchanged fields. Paid usage was off at the start.
+            if not (budget.windows or budget.paid or budget.blocked):
+                return None, None
+            if budget.paid is None:
+                budget.paid = False
+        word, why, _ = self.verdict(budget)
+        if word == "go":
+            return None, None
+        return "budget", why if word == "stop" else None
 
     def save(self):
         pmap.dump_json(os.path.join(self.dir, "result.json"), self.result)
@@ -452,7 +465,7 @@ class Night:
         """One item. A budget pause waits for the reset and carries on. Returns why the night must end, or None."""
         entry = {"id": job["id"], "title": job["title"], "status": "unfinished", "summary": "", "checks": "",
                  "questions": [], "note": ""}
-        name = slug(job["id"])
+        name = f"{len(self.result['jobs']) + 1}-{slug(job['id'])}"
         path = os.path.join(self.dir, name)
         try:
             tree = Worktree(self.repo, path, f"yah-night/{self.stamp}-{name}", base)
@@ -487,7 +500,7 @@ class Night:
             left = args.max_minutes * 60 - spent
             started = time.time()
             cmd = agent_command(self.agent, self.exe, path, tree.main_git_dir, prompt_for(job, m, answers, resumed))
-            how, report = run_agent(self, cmd, path, log_path, min(started + left, self.until.timestamp()))
+            how, report, ends = run_agent(self, cmd, path, log_path, min(started + left, self.until.timestamp()))
             spent += time.time() - started
             problem = tree.commit(job["title"])
             entry.update(tree.stats(), minutes=round(spent / 60))
@@ -497,6 +510,9 @@ class Night:
                 entry.update(status="failed", note=f"not committed: {problem}. Look at the folder before using it.")
                 break
             if how == "budget":
+                if ends:
+                    entry.update(status="unfinished", note=ends)
+                    break
                 entry["note"] = "paused when it reached the part of the plan kept for you"
                 self.save()
                 resumed = True
@@ -538,7 +554,7 @@ class Night:
                     break
             # A preflight or mid-task sample cannot tell us the ending balance.
             if self.agent == "codex" and not self.stop_reason() and any("minutes" in j for j in self.result["jobs"]):
-                final = quota.READERS[self.agent](self.exe, self.dir)
+                final = self.probe(self.until.timestamp())
                 if final.windows:
                     self.result["budget"]["after"] = final.as_dict()
         finally:

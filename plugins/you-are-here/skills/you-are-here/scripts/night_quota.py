@@ -23,7 +23,7 @@ KEEP_ENV = {"CLAUDE_CODE_OAUTH_TOKEN"}  # a plan login made with `claude setup-t
 class Budget:
     """windows: [{"name", "kind": "short"|"week", "left": 0-100, "resets_at": epoch or None}]
     paid: can paid usage take over? True, False, or None when the provider did not say.
-    blocked: the provider already refuses more work on the plan."""
+    blocked: the provider refuses work or returned a window without a usable reading."""
 
     def __init__(self, windows=(), paid=None, blocked=False, error=None):
         self.windows, self.paid, self.blocked, self.error = list(windows), paid, blocked, error
@@ -55,8 +55,10 @@ def codex_budget_from(result):
     windows = []
     for slot in ("primary", "secondary"):  # slots, not meanings: a plan can have its weekly window in either
         w = limits.get(slot)
-        if not isinstance(w, dict) or not number(w.get("usedPercent")):
+        if w is None:
             continue
+        if not isinstance(w, dict) or not number(w.get("usedPercent")):
+            return Budget(blocked=True, error=f"codex returned no usage for the {slot} window")
         minutes = w.get("windowDurationMins")
         kind = "short" if number(minutes) and minutes <= SHORT_MAX_MINUTES else "week"
         windows.append({"name": "5h" if minutes == 300 else "week" if minutes == 10080 else f"{minutes or '?'} min",
@@ -82,10 +84,11 @@ def claude_budget_from(info):
     windows = []
     unified = info.get("unifiedWindows")
     for name, w in (unified.items() if isinstance(unified, dict) else ()):
-        if isinstance(w, dict) and number(w.get("utilization")):
-            windows.append({"name": "5h" if name == "five_hour" else "week" if name == "seven_day" else name,
-                            "kind": "short" if name == "five_hour" else "week",
-                            "left": max(0, round(100 - 100 * w["utilization"], 1)), "resets_at": w.get("resetsAt")})
+        if not isinstance(w, dict) or not number(w.get("utilization")):
+            return Budget(blocked=True, error=f"claude returned no usage for the {name} window")
+        windows.append({"name": "5h" if name == "five_hour" else "week" if name == "seven_day" else name,
+                        "kind": "short" if name == "five_hour" else "week",
+                        "left": max(0, round(100 - 100 * w["utilization"], 1)), "resets_at": w.get("resetsAt")})
     status = info.get("overageStatus")
     paid = True if info.get("isUsingOverage") or status in ("allowed", "allowed_warning") else (
         False if status == "rejected" else None)
@@ -102,7 +105,7 @@ def claude_command(exe):
             "--verbose", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"]
 
 
-def read_codex(exe, cwd, timeout=30):
+def read_codex(exe, cwd, timeout):
     messages = [{"id": 0, "method": "initialize", "params": {"clientInfo": {
         "name": "you-are-here", "title": "you-are-here", "version": "1"}}},
         {"method": "initialized"}, {"id": 1, "method": "account/rateLimits/read"}]
@@ -111,7 +114,7 @@ def read_codex(exe, cwd, timeout=30):
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError as e:
         return Budget(error=f"could not start codex: {e}")
-    timer = threading.Timer(timeout, p.kill)
+    timer = threading.Timer(min(30, timeout), p.kill)
     timer.start()
     try:
         p.stdin.write("".join(json.dumps(m) + "\n" for m in messages).encode())
@@ -137,10 +140,10 @@ def read_codex(exe, cwd, timeout=30):
     return Budget(error="codex did not answer the usage question")
 
 
-def read_claude(exe, cwd, timeout=120):
+def read_claude(exe, cwd, timeout):
     try:
         p = subprocess.run(claude_command(exe), cwd=cwd, env=clean_env(), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(120, timeout))
     except (OSError, subprocess.TimeoutExpired) as e:
         return Budget(error=f"could not ask claude: {e}")
     info = None
@@ -172,24 +175,25 @@ PAID_HELP = {
 
 def verdict(agent, budget, keep, keep_week, now):
     """("go", why, None) | ("wait", why, epoch) | ("stop", why, None). Anything not known to be safe is a stop."""
+    if budget.paid:
+        return "stop", f"paid usage could take over: {PAID_HELP[agent]}", None
     if budget.error:
         return "stop", budget.error, None
     if budget.paid is None:
         return "stop", f"{agent} did not say whether paid usage is off, so the night will not risk it", None
-    if budget.paid:
-        return "stop", f"paid usage could take over: {PAID_HELP[agent]}", None
     week, short = budget.left("week"), budget.left("short")
     if week is None and short is None:
         return "stop", "no usage window to read", None
     if week is not None and week <= keep_week:
         return "stop", f"{week:g}% of the week is left and {keep_week:g}% is kept for you", None
-    if short is not None and short <= keep or budget.blocked:
+    if short is not None and short <= keep:
         resets = [w["resets_at"] for w in budget.windows if w["kind"] == "short" and number(w.get("resets_at"))]
-        why = (f"{short:g}% of the short window is left and {keep:g}% is kept for you" if short is not None
-               else f"{agent} says the limit is reached")
+        why = f"{short:g}% of the short window is left and {keep:g}% is kept for you"
         if resets and max(resets) > now:
             return "wait", why, max(resets)
         return "stop", why, None
+    if budget.blocked:
+        return "stop", f"{agent} says the limit is reached", None
     return "go", describe(budget), None
 
 

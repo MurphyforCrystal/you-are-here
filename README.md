@@ -98,9 +98,10 @@ In the morning the map has a "Last night" panel: what was done, what the agent s
 to decide, the plan balance before and after work when available, and the command that shows each change.
 Claude needs a model reply for each balance check, so it skips the extra check at the end.
 
-- **Only what you settled.** It runs open map items you name with `--do`. It does not look for ideas. An item that
-  waits on an unfinished step or on a decision you have not answered cannot run, nor can one that merges, publishes
-  or deletes. Decisions you answered are passed on as they are.
+- **Only what you settled.** It runs open map items you name with `--do`. It checks recorded dependencies and
+  unanswered decisions, and passes on the decisions you answered. The title filter catches some direct requests
+  like `Merge PR #140` but can miss `Review and merge PR #140`. Read the whole item and choose only reversible
+  local work.
 - **Only your plan.** It keeps 25% of the 5-hour window and 30% of the week for you (`--keep`, `--keep-week`; at least
   5%), waits when only the 5-hour window is short, and stops otherwise. It does not start unless the provider itself
   says paid usage is off: turn off usage credits for Claude; for Codex, the account must hold no credits. API keys are
