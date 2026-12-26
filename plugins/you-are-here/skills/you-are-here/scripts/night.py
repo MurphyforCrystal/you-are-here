@@ -365,8 +365,11 @@ def parse_until(text, now=None):
         raise argparse.ArgumentTypeError("use HH:MM, like 07:30")
     until = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
     if until <= now:
-        until += dt.timedelta(days=1)
-    # Resolve the local offset on the target date. It can change overnight.
+        # When clocks turn back, the second occurrence today can still be ahead.
+        repeated = until.replace(fold=1)
+        until = repeated if repeated.timestamp() > now.timestamp() else until + dt.timedelta(days=1)
+    if dt.datetime.fromtimestamp(until.timestamp()) != until:
+        raise argparse.ArgumentTypeError(f"{text} does not exist in local time on {until.date()}")
     return until.astimezone()
 
 
@@ -406,8 +409,8 @@ class Night:
     def read(self, deadline=None):
         deadline = self.until.timestamp() if deadline is None else deadline
         budget = self.probe(deadline)
-        if (budget.error and not budget.blocked and time.time() + self.retry_seconds < deadline
-                and not STOP.wait(self.retry_seconds)):
+        if (budget.error and not (budget.paid or budget.blocked)
+                and time.time() + self.retry_seconds < deadline and not STOP.wait(self.retry_seconds)):
             budget = self.probe(deadline)
         if budget.windows:
             self.result["budget"].setdefault("before", budget.as_dict())

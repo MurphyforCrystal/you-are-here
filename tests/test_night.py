@@ -219,6 +219,18 @@ class StartChecks(unittest.TestCase):
         self.runner.read = read
         self.assertEqual(self.runner.clear_to_go(), "stopped by hand")
 
+    def test_no_retry_when_claude_reports_paid_usage_without_windows(self, clock, stop):
+        clock.time.return_value = NOW
+        self.runner.agent = "claude"
+        for flags in ({"isUsingOverage": True}, {"overageStatus": "allowed"}, {"overageStatus": "allowed_warning"}):
+            first = quota.claude_budget_from({"status": "allowed", **flags})
+            reader = mock.Mock(side_effect=[first, quota.claude_budget_from(claude_info())])
+            with self.subTest(flags=flags), mock.patch.dict(quota.READERS, {"claude": reader}), \
+                    mock.patch.object(stop, "wait", return_value=False) as wait:
+                self.assertIn("paid usage", self.runner.clear_to_go() or "")
+                reader.assert_called_once()
+                wait.assert_not_called()
+
     def test_usage_reads_and_retries_fit_the_remaining_time(self, clock, stop):
         clock.time.return_value = NOW
         with mock.patch.dict(quota.READERS, {"codex": mock.Mock(return_value=quota.Budget(error="offline"))}), \
@@ -330,6 +342,16 @@ class Report(unittest.TestCase):
                     now = pmap.dt.datetime(2026, month, day, 22).astimezone()
                     until = night.parse_until("07:30", now)
                     self.assertEqual(time.strftime("%H:%M", time.localtime(until.timestamp())), "07:30")
+                for start, expected in (("2026-10-31T22:00-07:00", "2026-11-01T01:30-07:00"),
+                                        ("2026-11-01T01:45-07:00", "2026-11-01T01:30-08:00"),
+                                        ("2026-11-01T01:10-08:00", "2026-11-01T01:30-08:00"),
+                                        ("2026-11-01T01:45-08:00", "2026-11-02T01:30-08:00")):
+                    with self.subTest(start=start):
+                        until = night.parse_until("01:30", pmap.dt.datetime.fromisoformat(start))
+                        self.assertEqual(until.isoformat(timespec="minutes"), expected)
+                for start in ("2026-03-07T22:00-08:00", "2026-03-08T01:45-08:00"):
+                    with self.subTest(start=start), self.assertRaises(night.argparse.ArgumentTypeError):
+                        night.parse_until("02:30", pmap.dt.datetime.fromisoformat(start))
         finally:
             time.tzset()
 
