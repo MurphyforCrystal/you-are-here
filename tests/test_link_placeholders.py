@@ -33,3 +33,28 @@ class RenderPlaceholderTests(unittest.TestCase):
         self.pmap("render")
         page = read(os.path.join(self.out, "index.html"))
         self.assertIn("trace \ufffd9999\ufffd next", page)
+
+    def test_render_preserves_balanced_terminal_parentheses_in_urls(self):
+        # A URL ending in a balanced pair is a common documentation path;
+        # closing punctuation belonging to the surrounding prose is separate.
+        self.pmap("collect", "--no-gh")
+        m = copy.deepcopy(MAP)
+        cases = [
+            ("https://example.invalid/Topic_(review)", "https://example.invalid/Topic_(review)", ""),
+            ("(https://example.invalid/docs_(nested_(chapter))).", "https://example.invalid/docs_(nested_(chapter))", ")."),
+            ("https://example.invalid/file_(v2.)!", "https://example.invalid/file_(v2.)", "!"),
+            ("[https://example.invalid/plain]", "https://example.invalid/plain", "]"),
+            ("https://example.invalid/path_(notes)）。，", "https://example.invalid/path_(notes)", "）。，"),
+            ("See https://example.invalid/plain).", "https://example.invalid/plain", ")."),
+            ("https://example.invalid/encoded_%28chapter%29.", "https://example.invalid/encoded_%28chapter%29", "."),
+            ("See `https://example.invalid/inline_(code)`", "https://example.invalid/inline_(code)", "</code>"),
+        ]
+        m["headline"] = " | ".join(text for text, _, _ in cases)
+        self.write_map(m)
+        self.pmap("render")
+        page = read(os.path.join(self.out, "index.html"))
+        for text, url, suffix in cases:
+            with self.subTest(text=text):
+                import re
+                pattern = 'href="' + re.escape(url) + '"[^>]*title="' + re.escape(url) + '">[^<]*</a>' + re.escape(suffix)
+                self.assertRegex(page, pattern)

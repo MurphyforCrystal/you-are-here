@@ -3,7 +3,28 @@ import html
 import re
 
 
-URL_RE = re.compile(r"https?://[^\s<>\"'`]+[^\s<>\"'`.,;:!?)\]）。，；]")
+URL_RE = re.compile(r"https?://[^\s<>\"'`]+[^\s<>\"'`.,;:!?\]）。，；]")
+
+
+TRAILING_PROSE = ".,;:!?)]）。，；"
+
+
+def trim_url(url):
+    """Preserve terminal balanced URL parentheses; remove surrounding punctuation."""
+    if not url.endswith(")"):
+        return url  # the matcher already trims other trailing prose punctuation
+    depth = 0
+    last_matched_close = -1
+    for index, char in enumerate(url):
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+            last_matched_close = index
+    end = len(url)
+    while end and url[end - 1] in TRAILING_PROSE and end - 1 != last_matched_close:
+        end -= 1
+    return url[:end]
 
 
 def short_url(url, slug=None):
@@ -36,8 +57,13 @@ class R:
         links = []
 
         def keep(m):  # long URLs become short labels; the full URL stays in the link
-            links.append(m.group(0))
-            return f"\x00{len(links) - 1}\x00"
+            matched = m.group(0)
+            url = trim_url(matched)
+            # Retain the pre-existing minimum of two characters after the scheme.
+            if len(url) != len(matched) and len(url) - url.index("://") - 3 < 2:
+                return matched
+            links.append(url)
+            return f"\x00{len(links) - 1}\x00" + matched[len(url):]
         raw = URL_RE.sub(keep, raw)
         t = html.escape(raw)
         t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
