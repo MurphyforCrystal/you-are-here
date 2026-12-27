@@ -5,6 +5,10 @@ import os
 SEVERE_COMMITS = 20  # this far behind, the map's content no longer describes the project
 SEVERE_HOURS = 72
 
+# Strip refs/tags/ exactly: refname:short changes when a branch shares a tag name.
+TAG_NAME_FORMAT = "--format=%(refname:strip=2)"
+TAG_DATE_FORMAT = TAG_NAME_FORMAT + "\x03%(creatordate:iso-strict)"
+
 
 def check_staleness(repo, d, commits_at, hours, files_at, *,
                     load_json, new_commit_range, git, ref_shas, tag_names, worktree):
@@ -33,7 +37,7 @@ def check_staleness(repo, d, commits_at, hours, files_at, *,
         new_tags = sorted(set(tag_names(repo)) - set(baseline["tags"]))
     else:  # map rendered by an older version: fall back to tag dates
         new_tags = []
-        ok, out = git(repo, "for-each-ref", "--format=%(refname:short)\x03%(creatordate:iso-strict)", "refs/tags")
+        ok, out = git(repo, "for-each-ref", TAG_DATE_FORMAT, "refs/tags")
         t0 = dt.datetime.fromisoformat(since)
         for line in (out.splitlines() if ok and out else []):
             name, _, date = line.partition("\x03")
