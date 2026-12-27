@@ -10,6 +10,11 @@ TAG_NAME_FORMAT = "--format=%(refname:strip=2)"
 TAG_DATE_FORMAT = TAG_NAME_FORMAT + "\x03%(creatordate:iso-strict)"
 
 
+def ref_records(out):
+    """Git emits LF records; Unicode spaces and separators are valid ref bytes."""
+    return (out[:-1] if out.endswith("\n") else out).split("\n") if out else []
+
+
 def check_staleness(repo, d, commits_at, hours, files_at, *,
                     load_json, new_commit_range, git, ref_shas, tag_names, worktree):
     """Cheap staleness check (git only, no network, no model): status none | fresh | stale.
@@ -37,9 +42,9 @@ def check_staleness(repo, d, commits_at, hours, files_at, *,
         new_tags = sorted(set(tag_names(repo)) - set(baseline["tags"]))
     else:  # map rendered by an older version: fall back to tag dates
         new_tags = []
-        ok, out = git(repo, "for-each-ref", TAG_DATE_FORMAT, "refs/tags")
+        ok, out = git(repo, "for-each-ref", TAG_DATE_FORMAT, "refs/tags", strip=False)
         t0 = dt.datetime.fromisoformat(since)
-        for line in (out.splitlines() if ok and out else []):
+        for line in (ref_records(out) if ok else []):
             name, _, date = line.partition("\x03")
             try:
                 if dt.datetime.fromisoformat(date.replace("Z", "+00:00")) > t0:

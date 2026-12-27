@@ -34,7 +34,7 @@ from pmap_checklist import checklist, newest_plans, taskmaster_progress
 from pmap_summary_times import pending_answers, recent_answers
 from pmap_storage import dump_json, load_json, locked, write_text
 from pmap_git_log import parse_commits
-from pmap_staleness import TAG_DATE_FORMAT, TAG_NAME_FORMAT, check_staleness
+from pmap_staleness import TAG_DATE_FORMAT, TAG_NAME_FORMAT, check_staleness, ref_records
 from pmap_links import R, URL_RE, short_url
 from pmap_unmapped import unmapped_files
 from pmap_validation import PART_STATUS, MS_STATUS, OWNERS, EDGE_KIND, parse_deadline, validate, overlap_warnings
@@ -128,8 +128,8 @@ def ref_shas(repo):
 
 
 def tag_names(repo):
-    ok, out = git(repo, "for-each-ref", TAG_NAME_FORMAT, "refs/tags")
-    return sorted(out.splitlines()) if ok and out else []
+    ok, out = git(repo, "for-each-ref", TAG_NAME_FORMAT, "refs/tags", strip=False)
+    return sorted(ref_records(out)) if ok else []
 
 
 def worktree(repo):
@@ -227,11 +227,11 @@ def collect_git(repo, baseline, state, incremental, warnings):
 
     f["worktree"], f["_worktree_fp"] = worktree(repo)
     ok, br = git(repo, "for-each-ref", "--sort=-committerdate", "--count=15",
-                 "--format=%(refname:short)\x03%(committerdate:iso-strict)\x03%(upstream:track)", "refs/heads")
-    f["branches"] = [dict(zip(("name", "date", "track"), l.split("\x03"))) for l in br.splitlines()] if ok and br else []
+                 "--format=%(refname:short)\x03%(committerdate:iso-strict)\x03%(upstream:track)", "refs/heads", strip=False)
+    f["branches"] = [dict(zip(("name", "date", "track"), l.split("\x03"))) for l in ref_records(br)] if ok else []
     ok, tg = git(repo, "for-each-ref", "--sort=-creatordate", "--count=12",
-                 TAG_DATE_FORMAT, "refs/tags")
-    f["tags"] = [dict(zip(("name", "date"), l.split("\x03"))) for l in tg.splitlines()] if ok and tg else []
+                 TAG_DATE_FORMAT, "refs/tags", strip=False)
+    f["tags"] = [dict(zip(("name", "date"), l.split("\x03"))) for l in ref_records(tg)] if ok else []
 
     docs = []
     for name in sorted(os.listdir(repo)):
